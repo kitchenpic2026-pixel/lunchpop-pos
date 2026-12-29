@@ -1,5 +1,7 @@
 /**
- * 런치팝 GAS 백엔드 v2.5
+ * 런치팝 GAS 백엔드 v2.6
+ * 변경(v2.6): 시트 읽기가 느려질 때 대비 캐시 추가 — 인증설정/checkUpdate 5분,
+ *            fetchV2 결과 매장별 30초 캐시 (같은 요청 반복 시 시트를 다시 읽지 않음)
  * 변경(v2.5): 주방코드(매장목록 B열)로 한 주방의 여러 브랜드를 묶어서 조회/감지,
  *            getKitchen 액션 추가, 주방코드 드롭다운 설정 함수 추가
  * 변경(v2.4): 공유 API 키 인증(과도기 모드), markDone rowIndex 상한 검증,
@@ -22,8 +24,22 @@ function doGet(e) {
     // 버전관리 시트:
     //   E2 = 공유 API 키 (비어있으면 인증 비활성 상태 = 기존 동작과 동일, 과도기 시작 전 기본값)
     //   F2 = 인증모드: "GRACE"(기본, 키 없어도 경고 로그만 남기고 통과) 또는 "STRICT"(키 불일치 시 차단)
-    var configuredKey = versionSheet ? String(versionSheet.getRange("E2").getValue()).trim() : "";
-    var authMode = versionSheet ? String(versionSheet.getRange("F2").getValue()).trim().toUpperCase() : "GRACE";
+    // 설정값은 5분 캐시 (매 요청마다 시트를 읽지 않도록)
+    var _cache = CacheService.getScriptCache();
+    var _cfg = _cache.get("cfg_v1");
+    if (_cfg) {
+      _cfg = JSON.parse(_cfg);
+    } else {
+      _cfg = { k: "", m: "GRACE", ver: "1.0", url: "", sha: "" };
+      if (versionSheet) {
+        var _v = versionSheet.getRange("A2:F2").getValues()[0];
+        _cfg = { ver: String(_v[0]), url: String(_v[1]), sha: String(_v[2]),
+                 k: String(_v[4]).trim(), m: String(_v[5]).trim().toUpperCase() };
+      }
+      _cache.put("cfg_v1", JSON.stringify(_cfg), 300);
+    }
+    var configuredKey = _cfg.k;
+    var authMode = _cfg.m || "GRACE";
     if (authMode !== "STRICT") authMode = "GRACE";
 
     function checkAuth(actionName) {
@@ -48,13 +64,7 @@ function doGet(e) {
     // ── [액션 1] 업데이트 확인 (인증 불필요 — 최초 부팅 시 필요) ──
     // 버전관리 시트 구조: A2=버전번호, B2=다운로드 URL, C2=sha256 해시값
     if (action === "checkUpdate") {
-      var vData = { version: "1.0", url: "", sha256: "" };
-      if (versionSheet) {
-        vData.version = String(versionSheet.getRange("A2").getValue());
-        vData.url     = String(versionSheet.getRange("B2").getValue());
-        vData.sha256  = String(versionSheet.getRange("C2").getValue());
-      }
-      return createJSON(vData);
+      return createJSON({ version: _cfg.ver, url: _cfg.url, sha256: _cfg.sha });
     }
 
     // ── [액션 2] 매장 리스트 가져오기 (인증 불필요 — 최초 설정 화면에서 사용) ──
@@ -136,6 +146,10 @@ function doGet(e) {
     // ── [액션 5] 전체 주문 현황 가져오기 (신규 정식 버전) ──
     if (action === "fetchV2") {
       if (!checkAuth("fetchV2")) return createJSON({ status: "error", msg: "unauthorized" });
+      // 같은 매장의 반복 요청은 30초 캐시로 응답 (재시도 폭주 시 시트 부하 차단)
+      var fvKey = "fv2_" + Utilities.base64EncodeWebSafe(storeName, Utilities.Charset.UTF_8);
+      var fvHit = _cache.get(fvKey);
+      if (fvHit) return ContentService.createTextOutput(fvHit).setMimeType(ContentService.MimeType.JSON);
       if (!sheet) return createJSON([]);
       var lastRow2 = sheet.getLastRow();
       if (lastRow2 < 2) return createJSON([]);
@@ -179,6 +193,7 @@ function doGet(e) {
           });
         }
       }
+      try { _cache.put(fvKey, JSON.stringify(result), 30); } catch (ce) {}
       return createJSON(result);
     }
 
