@@ -23,7 +23,8 @@ import serial
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
 
-BACKUP_VERSION = "1.2"
+BACKUP_VERSION = "1.3"
+SERVER_TIMEOUT = 60  # 서버(GAS) 대기 시간(초)
 WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzG_q6m1svwhZZny0DAz1s29qEGfVUO_gdnUOelX5QmIKPjTM8kvYjYhro_b7b_7w/exec"
 # Master와 동일한 공유 인증 키. STRICT 모드에서도 이 도구가 계속 동작하도록 함.
 API_KEY = "7d7bcc91e8ba535b5c7d43ed4b81c9865141ad2d15a52e17"
@@ -78,7 +79,7 @@ def _sanitize(text):
     return re.sub(r'[\x00-\x1f\x7f]', '', str(text))
 
 
-def fetch_with_retry(url, params=None, retries=3, timeout=20):
+def fetch_with_retry(url, params=None, retries=3, timeout=SERVER_TIMEOUT):
     for i in range(retries):
         try:
             resp = requests.get(url, params=params, timeout=timeout)
@@ -97,7 +98,7 @@ def send_mark_done(row_index, order_no, retries=3):
         "rowIndex": row_index,
         "orderNo": order_no,
         "apiKey": API_KEY
-    }, retries=retries, timeout=10)
+    }, retries=retries, timeout=SERVER_TIMEOUT)
     if not resp:
         return False
     try:
@@ -338,7 +339,7 @@ class BackupApp:
     def _load_stores(self):
         def worker():
             try:
-                resp = requests.get(WEB_APP_URL, params={"action": "getStores"}, timeout=10)
+                resp = requests.get(WEB_APP_URL, params={"action": "getStores"}, timeout=SERVER_TIMEOUT)
                 stores = resp.json() if resp.status_code == 200 else []
                 if not isinstance(stores, list):
                     stores = []
@@ -366,14 +367,17 @@ class BackupApp:
             try:
                 resp = requests.get(WEB_APP_URL, params={
                     "action": "fetchV2", "storeName": store, "apiKey": API_KEY
-                }, timeout=20)
+                }, timeout=SERVER_TIMEOUT)
+                resp.raise_for_status()
                 data = resp.json()
                 if isinstance(data, list):
                     # 매장 PC의 자동인쇄 로직과 동일한 기준(출력선택=TRUE, 인쇄완료=FALSE)
                     pending = [o for o in data if isinstance(o, dict)
                                and o.get('isQueued') and not o.get('isPrinted')]
                 else:
-                    pending = []
+                    # 서버가 목록 대신 오류(unauthorized, 할당량 초과 등)를 보낸 경우 — "주문 없음"과 구분
+                    msg = data.get('msg') if isinstance(data, dict) else None
+                    err = f"서버 오류 응답: {msg or str(data)[:200]}"
             except Exception as e:
                 err = str(e)
 
@@ -381,7 +385,7 @@ class BackupApp:
                 self.fetch_btn.configure(state="normal", text="미인쇄 주문 가져오기")
                 if pending is None:
                     messagebox.showerror("오류", f"주문 조회에 실패했습니다.\n\n{err}")
-                    self.status_var.set("조회 실패 — 네트워크 상태를 확인해주세요.")
+                    self.status_var.set("조회 실패 — 서버/네트워크 상태를 확인해주세요.")
                     return
                 self.orders = pending
                 self._populate_list()

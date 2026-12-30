@@ -79,7 +79,8 @@ _polling_thread             # 60초 폴링 스레드 (watchdog이 감시)
 
 ## 알려진 설계 결정
 
-- **printed_ids 영속화 불필요**: 재시작 후 서버 `isPrinted=true` 값으로 자동 복구됨
+- **printed_ids 부분 영속화 (v4.9)**: 인쇄 직후 `pending_ack.json`에 먼저 저장, 서버 전송은 `_ack_sender` 스레드가 담당. 전송 성공 후에도 15분 보관(GAS 캐시 갱신 전 재시작 시 중복 출력 방지). 재시작 시 이 파일의 주문번호를 printed_ids로 복구
+- **markDone 행 번호 검증 (GAS v2.8)**: 행 번호의 H열 주문번호가 다르면 주문번호로 검색 (캐시·정렬로 행이 바뀌어도 오처리 방지)
 - **Launcher 업데이트 거의 없음**: GAS URL 변경 또는 Launcher 버그 시에만 필요
 - **Master SHA256 기반 업데이트**: 버전 번호가 아닌 SHA256으로 감지 (A2는 기록용)
 - **GAS 날짜 필터**: P2 셀과 G열 날짜를 `\D` 정규식으로 숫자만 추출해 비교

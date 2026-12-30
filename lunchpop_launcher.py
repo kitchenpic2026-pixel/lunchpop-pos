@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime
 
-LAUNCHER_VERSION = "1.1"
+LAUNCHER_VERSION = "1.2"
 GAS_URL = "https://script.google.com/macros/s/AKfycbzG_q6m1svwhZZny0DAz1s29qEGfVUO_gdnUOelX5QmIKPjTM8kvYjYhro_b7b_7w/exec"
 MASTER_EXE_NAME = "LunchPop_Master.exe"
 
@@ -118,7 +118,7 @@ def make_progress_window():
 # ── 업데이트 실행 ─────────────────────────────────────────
 def check_and_update():
     try:
-        resp = requests.get(GAS_URL, params={"action": "checkUpdate"}, timeout=15)
+        resp = requests.get(GAS_URL, params={"action": "checkUpdate"}, timeout=40)
         data = resp.json()
         if not isinstance(data, dict):
             log(f"[WARN] 업데이트 확인 응답 형식 이상: {data!r}")
