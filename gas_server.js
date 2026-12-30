@@ -1,5 +1,7 @@
 /**
- * 런치팝 GAS 백엔드 v2.7
+ * 런치팝 GAS 백엔드 v2.8
+ * 변경(v2.8): markDone이 행 번호의 주문번호(H열)를 확인 후 처리 — 다르면 주문번호로 찾아서 처리
+ *            (캐시/정렬/날짜 변경으로 행 번호가 바뀌어도 다른 주문이 완료 처리되지 않도록)
  * 변경(v2.7): 1분마다(KST 08~14시) 시간 트리거(precomputeOrders)가 전 매장 주문을 미리 계산해 캐시에 저장 →
  *            매장 PC의 fetchV2는 시트를 읽지 않고 캐시로 즉시 응답 (setupPrecomputeTrigger 1회 실행 필요)
  * 변경(v2.6): 시트 읽기가 느려질 때 대비 캐시 추가 — 인증설정/checkUpdate 5분,
@@ -132,8 +134,13 @@ function doGet(e) {
       }
 
       if (rowIndexValid) {
-        sheet.getRange(rowIndex, 12).setValue("TRUE");
-        return createJSON({ status: "success" });
+        // 행 번호가 가리키는 주문번호가 요청과 같을 때만 그 행을 처리 (다르면 아래에서 주문번호로 검색)
+        var rowOrderNo = String(sheet.getRange(rowIndex, 8).getValue());
+        if (!orderNo || rowOrderNo === String(orderNo)) {
+          sheet.getRange(rowIndex, 12).setValue("TRUE");
+          return createJSON({ status: "success" });
+        }
+        return markByOrderNo();
       } else if (orderNo) {
         // rowIndex가 없거나(구버전 클라이언트) 행 삭제/이동 등으로 더 이상 유효하지 않으면
         // orderNo 선형 탐색으로 폴백 (요청에 항상 둘 다 실려오므로 여기서 복구 가능)

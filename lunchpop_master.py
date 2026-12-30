@@ -17,6 +17,7 @@ import customtkinter as ctk
 import subprocess
 import winreg
 import shutil
+import queue
 
 # ==========================================
 # [UI 전역 설정]
@@ -27,7 +28,7 @@ ctk.set_default_color_theme("blue")
 # ==========================================
 # [설정] 버전 및 URL
 # ==========================================
-CURRENT_VERSION = 4.8
+CURRENT_VERSION = 4.9
 TARGET_EXE_NAME = "LunchPop_Master.exe"
 
 WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzG_q6m1svwhZZny0DAz1s29qEGfVUO_gdnUOelX5QmIKPjTM8kvYjYhro_b7b_7w/exec"
@@ -95,6 +96,8 @@ def parse_baud(value):
     except (TypeError, ValueError):
         return None
     return b if 300 <= b <= 921600 else None
+# 서버(GAS) 요청 대기 시간(초). 구글 시트가 느려질 때를 대비해 넉넉하게.
+SERVER_TIMEOUT = 60
 consecutive_fail_count = 0
 _polling_thread = None          # 폴링 스레드 레퍼런스 (watchdog용)
 
@@ -122,13 +125,27 @@ def write_local_log(text):
         pass
 
 
+# 원격 로그는 뒤에서 따로 전송 (서버가 느려도 인쇄 흐름을 막지 않도록)
+_remote_log_queue = queue.Queue(maxsize=500)
+
+
 def write_remote_log(text):
     write_local_log(text)
     store = CONFIG.get("storeName", "미설정매장")
     try:
-        requests.get(WEB_APP_URL, params={"action": "log", "storeName": store, "logMsg": text, "apiKey": API_KEY}, timeout=10)
-    except Exception as e:
-        write_local_log(f"[ERR] 원격 로그 전송 실패: {e}")
+        _remote_log_queue.put_nowait((store, text))
+    except queue.Full:
+        pass  # 서버 장애가 길어져 쌓인 경우 로컬 로그만 남김
+
+
+def _remote_log_sender():
+    while True:
+        store, text = _remote_log_queue.get()
+        try:
+            requests.get(WEB_APP_URL, params={"action": "log", "storeName": store, "logMsg": text, "apiKey": API_KEY},
+                         timeout=SERVER_TIMEOUT)
+        except Exception as e:
+            write_local_log(f"[ERR] 원격 로그 전송 실패: {e}")
 
 
 def fetch_with_retry(url, params=None, retries=3, timeout=20):
@@ -160,7 +177,7 @@ def fetch_kitchen_brands(store_name):
         return []
     try:
         resp = requests.get(WEB_APP_URL, params={"action": "getKitchen", "storeName": store_name},
-                            timeout=10)
+                            timeout=SERVER_TIMEOUT)
         if resp.status_code == 200:
             data = resp.json()
             brands = [str(b).strip() for b in data.get("brands", []) if str(b).strip()]
@@ -279,16 +296,38 @@ def save_pending_ack(items):
 
 
 pending_ack = load_pending_ack()
+_ack_event = threading.Event()
+ACK_KEEP_SEC = 15 * 60   # 전송 성공 후에도 15분간 보관 (서버 캐시가 갱신되기 전 재시작 시 중복 출력 방지)
+
+
+def _today():
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _load_printed_from_pending():
+    """재시작 시: 출력 직후 PC에 저장해 둔 주문번호를 printed_ids에 다시 올려 중복 출력 방지.
+    구버전(v4.8 이하) 파일 항목은 date가 없으므로 오늘 것으로 간주."""
+    with pending_ack_lock:
+        for item in pending_ack:
+            ono = item.get('orderNo', '')
+            if ono and item.get('date', _today()) == _today():
+                printed_ids.add(ono)
+
+
+_load_printed_from_pending()
 
 
 def queue_pending_ack(row_index, order_no):
+    """인쇄 직후 호출. 디스크에 먼저 저장한 뒤 서버 전송은 _ack_sender 스레드가 담당."""
     with pending_ack_lock:
-        pending_ack.append({"rowIndex": row_index, "orderNo": order_no})
+        pending_ack.append({"rowIndex": row_index, "orderNo": order_no,
+                            "date": _today(), "ackedAt": None})
         save_pending_ack(pending_ack)
+    _ack_event.set()
 
 
 def send_mark_done(row_index, order_no, retries=3):
-    """markDone 요청 후 실제 status=='success'까지 확인해야 성공으로 판정.
+    """markDone 요청 후 서버 status 반환 ("success" / "not_found", 그 외 실패는 None).
     GAS는 unauthorized/invalid rowIndex 등 논리적 실패도 HTTP 200으로 반환하므로
     resp가 truthy(HTTP 2xx)라는 것만으로는 서버가 실제로 처리했는지 알 수 없음."""
     resp = fetch_with_retry(WEB_APP_URL, params={
@@ -296,38 +335,51 @@ def send_mark_done(row_index, order_no, retries=3):
         "rowIndex": row_index,
         "orderNo": order_no,
         "apiKey": API_KEY
-    }, retries=retries, timeout=10)
+    }, retries=retries, timeout=SERVER_TIMEOUT)
     if not resp:
-        return False
+        return None
     try:
         data = resp.json()
     except Exception:
-        return False
-    return isinstance(data, dict) and data.get("status") == "success"
+        return None
+    if isinstance(data, dict) and data.get("status") in ("success", "not_found"):
+        return data.get("status")
+    return None
 
 
-def flush_pending_ack():
-    """이전에 실패한 markDone 재시도. 재시작 직후 fetchV2보다 먼저 호출되어야
-    서버에 인쇄완료가 반영된 뒤 주문 목록을 받아 중복 인쇄를 막을 수 있음.
-    네트워크 I/O(최대 수 초 x 건수) 중에는 락을 놓아서, 그 사이 재출력
-    스레드가 queue_pending_ack로 새 항목을 넣는 것을 막지 않도록 함."""
-    with pending_ack_lock:
-        items = list(pending_ack)
-    if not items:
-        return
-
-    succeeded = []
-    for item in items:
-        if send_mark_done(item.get('rowIndex', ''), item.get('orderNo', ''), retries=1):
-            write_local_log(f"[INFO] 지연된 markDone 재전송 성공: {item.get('orderNo', '')}")
-            succeeded.append(item)
-
-    if succeeded:
-        with pending_ack_lock:
-            for s in succeeded:
-                if s in pending_ack:
-                    pending_ack.remove(s)
-            save_pending_ack(pending_ack)
+def _ack_sender():
+    """인쇄완료(markDone)를 뒤에서 전송. 실패하면 30초 뒤 다시 시도.
+    날짜가 지난 항목은 행 번호가 바뀌었을 수 있으므로 주문번호로만 찾게 함."""
+    while True:
+        _ack_event.wait(timeout=30)
+        _ack_event.clear()
+        try:
+            with pending_ack_lock:
+                items = [it for it in pending_ack if not it.get('ackedAt')]
+            for item in items:
+                ono = item.get('orderNo', '')
+                same_day = item.get('date', '') == _today()
+                row = item.get('rowIndex', '') if (same_day or not ono) else ''
+                status = send_mark_done(row, ono, retries=1)
+                if status is None:
+                    continue
+                if status == "success":
+                    write_local_log(f"[INFO] 인쇄완료 전송 성공: {ono}")
+                else:
+                    write_local_log(f"[WARN] 인쇄완료 전송: 서버에서 주문을 찾지 못함 — {ono}")
+                with pending_ack_lock:
+                    item['ackedAt'] = time.time()
+                    save_pending_ack(pending_ack)
+            # 전송 완료 후 보관 기간이 지난 항목 정리
+            now_ts = time.time()
+            with pending_ack_lock:
+                keep = [it for it in pending_ack
+                        if not it.get('ackedAt') or now_ts - it['ackedAt'] < ACK_KEEP_SEC]
+                if len(keep) != len(pending_ack):
+                    pending_ack[:] = keep
+                    save_pending_ack(pending_ack)
+        except Exception as e:
+            write_local_log(f"[ERR] 인쇄완료 전송 스레드 오류: {e}")
 
 
 # ==========================================
@@ -514,7 +566,7 @@ def select_store_ui():
 
     def load_stores():
         try:
-            resp = requests.get(f"{WEB_APP_URL}?action=getStores", timeout=10)
+            resp = requests.get(f"{WEB_APP_URL}?action=getStores", timeout=SERVER_TIMEOUT)
             if resp.status_code == 200:
                 stores = resp.json()
                 def _apply_stores():
@@ -733,12 +785,11 @@ def process_print(order, is_reprint=False):
             # (건너뛰지 않으면: 다음 폴링에서 서버가 여전히 미인쇄로 응답 → 자동으로 또 인쇄됨)
             should_ack = (not is_reprint) or (not order.get('isPrinted', False))
             if should_ack:
-                if not send_mark_done(order.get('rowIndex', ''), ono):
-                    write_local_log(f"[WARN] markDone 전송 실패 (재시도 큐 등록): {ono}")
-                    queue_pending_ack(order.get('rowIndex', ''), ono)
                 if ono:  # 빈 문자열은 추가 금지 (전체 주문 차단 버그 방지)
                     with orders_lock:
                         printed_ids.add(ono)
+                # PC에 먼저 저장 → 서버 전송은 뒤에서 (출력은 바로 다음 주문으로)
+                queue_pending_ack(order.get('rowIndex', ''), ono)
             write_remote_log(f"{tag} 완료: {ono}")
             return True
         else:
@@ -810,17 +861,15 @@ def run_auto_printer():
                     GLOBAL_ORDERS = [o for o in GLOBAL_ORDERS if not o.get('isPrinted')]
                     printed_ids.clear()
                     past_logged_ids.clear()
+                _load_printed_from_pending()
                 last_cleanup_date = today_str
                 write_remote_log("[INFO] 새벽 메모리 정리 완료")
-
-            # 이전에 실패한 markDone 재전송 (fetchV2보다 먼저 — 재시작 시 중복 인쇄 방지)
-            flush_pending_ack()
 
             resp = fetch_with_retry(WEB_APP_URL, params={
                 "action": "fetchV2",
                 "storeName": MY_STORE_NAME,
                 "apiKey": API_KEY
-            }, retries=3, timeout=20)
+            }, retries=3, timeout=SERVER_TIMEOUT)
 
             if resp:
                 try:
@@ -1290,7 +1339,7 @@ class SmartDashboard:
 
         def _load_stores_bg():
             try:
-                resp = requests.get(f"{WEB_APP_URL}?action=getStores", timeout=10)
+                resp = requests.get(f"{WEB_APP_URL}?action=getStores", timeout=SERVER_TIMEOUT)
                 if resp.status_code == 200:
                     stores = resp.json()
                     def _apply():
@@ -1606,6 +1655,8 @@ if __name__ == '__main__':
 
     dashboard = SmartDashboard()
     dashboard.refresh_kitchen_brands()
+    threading.Thread(target=_remote_log_sender, daemon=True).start()
+    threading.Thread(target=_ack_sender, daemon=True).start()
     _polling_thread = threading.Thread(target=run_auto_printer, daemon=True)
     _polling_thread.start()
     threading.Thread(target=run_thread_watchdog, daemon=True).start()

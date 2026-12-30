@@ -9,11 +9,11 @@
 
 | 구성요소 | 현재 버전 |
 |---|---|
-| Master (`lunchpop_master.py`) | **v4.8** |
-| Launcher (`lunchpop_launcher.py`) | v1.1 |
+| Master (`lunchpop_master.py`) | **v4.9** |
+| Launcher (`lunchpop_launcher.py`) | v1.2 |
 | Setup (`lunchpop_setup.py`) | v1.1 |
-| 백업 출력 도구 (`lunchpop_backup.py`) | v1.2 |
-| GAS 백엔드 (`gas_server.js`) | **v2.5** |
+| 백업 출력 도구 (`lunchpop_backup.py`) | v1.3 |
+| GAS 백엔드 (`gas_server.js`) | **v2.8** |
 
 ---
 
@@ -152,6 +152,10 @@ lunchpop-pos/
 **배포 관리 → 기존 배포 ✏️ → 버전: 새 버전 → 배포**.
 "새 배포"를 만들면 URL이 바뀌어 **전 매장이 중단**됩니다.
 
+**GAS v2.7부터**: 배포 후 편집기에서 `setupPrecomputeTrigger`를 **한 번** 실행해야 합니다
+(KST 08~14시 1분마다 전 매장 주문을 미리 계산해 캐시 → 시트가 느려도 매장 PC 응답은 빠름).
+왼쪽 "트리거" 메뉴에 `precomputeOrders`(1분), `checkHealthAndAlert`(10분)가 있으면 정상.
+
 > 클라이언트와 GAS를 함께 바꿀 때는 보통 **클라이언트 먼저 → 매장 PC 업데이트 확인 → GAS** 순서.
 
 ---
@@ -199,7 +203,8 @@ lunchpop-pos/
 ## 🛟 장애 대응 (백업 출력)
 
 매장 PC가 꺼졌거나 고장났을 때 시설 관리실 PC에서:
-1. `LunchPop_Backup.exe` 실행 (Release에서 다운로드, 자동 업데이트 없음)
+1. `LunchPop_Backup.exe` 실행 (자동 업데이트 없음 — 새 버전은 다시 다운로드)
+   - 다운로드: <https://github.com/kitchenpic2026-pixel/lunchpop-pos/releases/latest/download/LunchPop_Backup.exe>
 2. 매장 선택 → **미인쇄 주문 가져오기** → 출력 → 인쇄완료 자동 기록
    - 같은 주방 묶음 매장은 두 브랜드 주문이 함께 조회되며 목록에 `[브랜드]` 표시
 
@@ -236,6 +241,8 @@ python -m PyInstaller --onefile --noconsole --name "LunchPop_Master" \
 
 | 버전 | 주요 변경사항 |
 |------|-------------|
+| v4.9 | 서버 대기 시간 20/10초 → 60초, 로그·인쇄완료 전송을 뒤에서 처리(출력이 서버 응답을 기다리지 않음), 인쇄 직후 PC에 먼저 저장해 재시작 시 중복 출력 방지, 날짜 지난 인쇄완료는 주문번호로 전송 / Backup v1.3(대기 60초, 서버 오류를 "주문 없음"과 구분), Launcher v1.2(업데이트 확인 대기 40초) |
+| GAS v2.6~2.8 | 2026-12-29~30 구글 시트 읽기 지연 대응: 설정·조회 캐시(v2.6), 1분 주기 주문 사전계산 트리거(v2.7), markDone 행 번호의 주문번호 확인 후 처리(v2.8) |
 | v4.8 | 같은 주방(주방코드) 브랜드 묶음 출력, 영수증 브랜드명을 주문 기준으로 / GAS v2.5, Backup v1.2 |
 | v4.7 | COM 프린터 통신 속도(baud rate) 선택 |
 | v4.6 | 배달일자가 지난 주문 자동출력 보류, 영수증에 배달일자 표시, 백업 도구 CI 빌드 |
