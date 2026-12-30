@@ -1,5 +1,7 @@
 /**
- * 런치팝 GAS 백엔드 v2.6
+ * 런치팝 GAS 백엔드 v2.7
+ * 변경(v2.7): 2분마다 시간 트리거(precomputeOrders)가 전 매장 주문을 미리 계산해 캐시에 저장 →
+ *            매장 PC의 fetchV2는 시트를 읽지 않고 캐시로 즉시 응답 (setupPrecomputeTrigger 1회 실행 필요)
  * 변경(v2.6): 시트 읽기가 느려질 때 대비 캐시 추가 — 인증설정/checkUpdate 5분,
  *            fetchV2 결과 매장별 30초 캐시 (같은 요청 반복 시 시트를 다시 읽지 않음)
  * 변경(v2.5): 주방코드(매장목록 B열)로 한 주방의 여러 브랜드를 묶어서 조회/감지,
@@ -146,8 +148,8 @@ function doGet(e) {
     // ── [액션 5] 전체 주문 현황 가져오기 (신규 정식 버전) ──
     if (action === "fetchV2") {
       if (!checkAuth("fetchV2")) return createJSON({ status: "error", msg: "unauthorized" });
-      // 같은 매장의 반복 요청은 30초 캐시로 응답 (재시도 폭주 시 시트 부하 차단)
-      var fvKey = "fv2_" + Utilities.base64EncodeWebSafe(storeName, Utilities.Charset.UTF_8);
+      // precomputeOrders 트리거가 미리 만들어 둔 결과(또는 직전 결과)가 있으면 시트를 읽지 않고 응답
+      var fvKey = _fv2Key(storeName);
       var fvHit = _cache.get(fvKey);
       if (fvHit) return ContentService.createTextOutput(fvHit).setMimeType(ContentService.MimeType.JSON);
       if (!sheet) return createJSON([]);
@@ -193,7 +195,7 @@ function doGet(e) {
           });
         }
       }
-      try { _cache.put(fvKey, JSON.stringify(result), 30); } catch (ce) {}
+      try { _cache.put(fvKey, JSON.stringify(result), 600); } catch (ce) {}
       return createJSON(result);
     }
 
@@ -258,6 +260,75 @@ function _groupBrandsOf(ss, storeName) {
   var kg = _kitchenGroups(ss.getSheetByName("매장목록"));
   var key = kg.groupOf[storeName];
   return key ? kg.members[key] : [storeName];
+}
+
+
+function _fv2Key(storeName) {
+  return "fv2_" + Utilities.base64EncodeWebSafe(String(storeName), Utilities.Charset.UTF_8);
+}
+
+
+// ── [트리거] 전 매장 주문 목록 미리 계산 → 캐시 (2분마다) ──
+// 시트 읽기가 느릴 때도 매장 PC 요청은 캐시로 즉시 응답하도록, 시트는 여기서 한 번에 2번만 읽음.
+// 운영 시간(KST 06~15시)에만 동작해 트리거 실행시간 한도를 아낌.
+function precomputeOrders() {
+  var hour = Number(Utilities.formatDate(new Date(), "GMT+9", "H"));
+  if (hour < 6 || hour >= 15) return;
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName("data");
+  if (!sheet) return;
+
+  // A1:P(최대행)를 한 번에 읽음 (P2 = 서비스 날짜, A~L = 주문)
+  var all = sheet.getRange(1, 1, sheet.getMaxRows(), 16).getDisplayValues();
+  var refDate = all.length > 1 ? String(all[1][15]).trim() : "";
+  var refNorm = refDate.replace(/\D/g, "");
+  var kg = _kitchenGroups(ss.getSheetByName("매장목록"));
+
+  // 주방 그룹별 결과
+  var byGroup = {};
+  for (var j = 1; j < all.length; j++) {
+    var row = all[j];
+    var brand = String(row[4]).trim();
+    if (!brand) continue;
+    if (refDate !== "" && String(row[6]).replace(/\D/g, "") !== refNorm) continue;
+    var gkey = kg.groupOf[brand] || ("brand:" + brand);
+    if (!byGroup[gkey]) byGroup[gkey] = [];
+    byGroup[gkey].push({
+      rowIndex:     j + 1,
+      customerName: row[1],
+      menuName:     row[2],
+      quantity:     row[3],
+      storeName:    row[4],
+      address:      row[9],
+      resDate:      row[6],
+      orderNo:      row[7],
+      deliveryTime: row[8],
+      isQueued:     row[10] === "TRUE",
+      isPrinted:    row[11] === "TRUE"
+    });
+  }
+
+  // 매장명(매장 PC 설정값)별로 캐시 저장 — 매장목록의 모든 브랜드 + data에 있는 브랜드
+  var names = {};
+  for (var b in kg.groupOf) names[b] = true;
+  for (var g in byGroup) for (var k = 0; k < byGroup[g].length; k++) names[String(byGroup[g][k].storeName).trim()] = true;
+  var batch = {};
+  for (var n in names) {
+    var key = kg.groupOf[n] || ("brand:" + n);
+    batch[_fv2Key(n)] = JSON.stringify(byGroup[key] || []);
+  }
+  CacheService.getScriptCache().putAll(batch, 600);
+}
+
+function setupPrecomputeTrigger() {
+  // Apps Script 편집기에서 한 번만 수동 실행. 재실행해도 중복 등록되지 않음.
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === "precomputeOrders") ScriptApp.deleteTrigger(triggers[i]);
+  }
+  ScriptApp.newTrigger("precomputeOrders").timeBased().everyMinutes(2).create();
+  precomputeOrders();
 }
 
 
