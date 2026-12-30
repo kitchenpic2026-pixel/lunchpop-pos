@@ -1,6 +1,6 @@
 /**
  * 런치팝 GAS 백엔드 v2.7
- * 변경(v2.7): 2분마다 시간 트리거(precomputeOrders)가 전 매장 주문을 미리 계산해 캐시에 저장 →
+ * 변경(v2.7): 1분마다(KST 08~14시) 시간 트리거(precomputeOrders)가 전 매장 주문을 미리 계산해 캐시에 저장 →
  *            매장 PC의 fetchV2는 시트를 읽지 않고 캐시로 즉시 응답 (setupPrecomputeTrigger 1회 실행 필요)
  * 변경(v2.6): 시트 읽기가 느려질 때 대비 캐시 추가 — 인증설정/checkUpdate 5분,
  *            fetchV2 결과 매장별 30초 캐시 (같은 요청 반복 시 시트를 다시 읽지 않음)
@@ -268,12 +268,12 @@ function _fv2Key(storeName) {
 }
 
 
-// ── [트리거] 전 매장 주문 목록 미리 계산 → 캐시 (2분마다) ──
+// ── [트리거] 전 매장 주문 목록 미리 계산 → 캐시 (1분마다) ──
 // 시트 읽기가 느릴 때도 매장 PC 요청은 캐시로 즉시 응답하도록, 시트는 여기서 한 번에 2번만 읽음.
-// 운영 시간(KST 06~15시)에만 동작해 트리거 실행시간 한도를 아낌.
+// 운영 시간(KST 08~14시)에만 동작해 트리거 실행시간 한도를 아낌.
 function precomputeOrders() {
   var hour = Number(Utilities.formatDate(new Date(), "GMT+9", "H"));
-  if (hour < 6 || hour >= 15) return;
+  if (hour < 8 || hour >= 14) return;
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName("data");
@@ -327,7 +327,7 @@ function setupPrecomputeTrigger() {
   for (var i = 0; i < triggers.length; i++) {
     if (triggers[i].getHandlerFunction() === "precomputeOrders") ScriptApp.deleteTrigger(triggers[i]);
   }
-  ScriptApp.newTrigger("precomputeOrders").timeBased().everyMinutes(2).create();
+  ScriptApp.newTrigger("precomputeOrders").timeBased().everyMinutes(1).create();
   precomputeOrders();
 }
 
